@@ -1,4 +1,24 @@
 import os
+import time
+
+def _prepend_env_path(name, paths):
+	current = os.environ.get(name, "")
+	parts = [p for p in current.split(os.pathsep) if p]
+	for path in reversed(paths):
+		if os.path.exists(path) and path not in parts:
+			parts.insert(0, path)
+	os.environ[name] = os.pathsep.join(parts)
+
+mujoco_path = os.path.expanduser("~/.mujoco/mujoco210")
+if os.path.exists(mujoco_path):
+	os.environ.setdefault("MUJOCO_PATH", mujoco_path)
+	os.environ.setdefault("MUJOCO_PY_MUJOCO_PATH", mujoco_path)
+	_prepend_env_path("LD_LIBRARY_PATH", [
+		os.path.join(mujoco_path, "bin"),
+		"/usr/lib/nvidia",
+		"/usr/lib/x86_64-linux-gnu",
+		os.path.join(os.environ.get("CONDA_PREFIX", ""), "lib"),
+	])
 import warnings
 warnings.filterwarnings("ignore")
 import math
@@ -8,8 +28,12 @@ import wandb
 import numpy as np
 import hydra
 from omegaconf import OmegaConf
-import gym, d4rl
-import d4rl.gym_mujoco
+import gym
+try:
+	import d4rl
+	import d4rl.gym_mujoco
+except ModuleNotFoundError:
+	d4rl = None
 import sys
 sys.path.append('./dppo')
  
@@ -34,6 +58,13 @@ base_path = os.path.dirname(os.path.abspath(__file__))
 )
 def main(cfg: OmegaConf):
 	OmegaConf.resolve(cfg)
+	run_initial_eval = OmegaConf.select(cfg, "run_initial_eval", default=True)
+	total_timesteps = OmegaConf.select(cfg, "total_timesteps", default=20000000)
+	start_time = time.time()
+	print(
+		f"[setup] device={cfg.device}, algorithm={cfg.algorithm}, "
+		f"n_envs={cfg.env.n_envs}, act_steps={cfg.act_steps}"
+	)
 
 	random.seed(cfg.seed)
 	np.random.seed(cfg.seed)
@@ -54,6 +85,11 @@ def main(cfg: OmegaConf):
 	num_env = cfg.env.n_envs
 	def make_env():
 		if cfg.env_name in ['halfcheetah-medium-v2', 'hopper-medium-v2', 'walker2d-medium-v2']:
+			if d4rl is None:
+				raise ModuleNotFoundError(
+					"d4rl is required for D4RL locomotion tasks. "
+					"Install d4rl before using halfcheetah/hopper/walker2d configs."
+				)
 			env = gym.make(cfg.env_name)
 			env = ObservationWrapperGym(env, cfg.normalization_path)
 		elif cfg.env_name in ['lift', 'can', 'square', 'transport']:
@@ -62,11 +98,15 @@ def main(cfg: OmegaConf):
 		env = ActionChunkWrapper(env, cfg, max_episode_steps=cfg.env.max_episode_steps)
 		return env
 
+	phase_time = time.time()
 	base_policy = load_base_policy(cfg)
+	print(f"[timing] load_base_policy: {time.time() - phase_time:.1f}s")
+	phase_time = time.time()
 	env = make_vec_env(make_env, n_envs=num_env, vec_env_cls=SubprocVecEnv)
 	if cfg.algorithm == 'dsrl_sac':
 		env = DiffusionPolicyEnvWrapper(env, cfg, base_policy)
 	env.seed(cfg.seed + 1)
+	print(f"[timing] train env setup: {time.time() - phase_time:.1f}s")
 	post_linear_modules = None
 	if cfg.train.use_layer_norm:
 		post_linear_modules = [torch.nn.LayerNorm]
@@ -81,6 +121,7 @@ def main(cfg: OmegaConf):
 		post_linear_modules=post_linear_modules,
 		n_critics=cfg.train.n_critics,
 	)
+	phase_time = time.time()
 	if cfg.algorithm == 'dsrl_sac':
 		model = SAC(
 			"MlpPolicy",
@@ -131,6 +172,7 @@ def main(cfg: OmegaConf):
 			noise_critic_grad_steps=cfg.train.noise_critic_grad_steps,
 			critic_backup_combine_type=cfg.train.critic_backup_combine_type,
 		)
+	print(f"[timing] RL model setup: {time.time() - phase_time:.1f}s")
 
 	checkpoint_callback = CheckpointCallback(
 		save_freq=cfg.save_model_interval, 
@@ -140,18 +182,35 @@ def main(cfg: OmegaConf):
 		save_vecnormalize=True,
 	)
 
-	num_env_eval = cfg.env.n_eval_envs
-	eval_env = make_vec_env(make_env, n_envs=num_env_eval, vec_env_cls=SubprocVecEnv)
-	if cfg.algorithm == 'dsrl_sac':
-		eval_env = DiffusionPolicyEnvWrapper(eval_env, cfg, base_policy)
-	eval_env.seed(cfg.seed + num_env + 1) 
+	num_env_eval = int(cfg.env.n_eval_envs)
+	eval_episodes = 0
+	eval_env_fn = None
+	if cfg.num_evals > 0:
+		num_env_eval = max(1, min(num_env_eval, int(cfg.num_evals)))
+		eval_episodes = int(math.ceil(cfg.num_evals / num_env_eval))
+
+		def make_eval_env():
+			print(
+				f"[setup] creating eval env lazily: "
+				f"n_eval_envs={num_env_eval}, num_evals={cfg.num_evals}"
+			)
+			phase_time = time.time()
+			eval_env = make_vec_env(make_env, n_envs=num_env_eval, vec_env_cls=SubprocVecEnv)
+			if cfg.algorithm == 'dsrl_sac':
+				eval_env = DiffusionPolicyEnvWrapper(eval_env, cfg, base_policy)
+			eval_env.seed(cfg.seed + num_env + 1)
+			print(f"[timing] eval env setup: {time.time() - phase_time:.1f}s")
+			return eval_env
+
+		eval_env_fn = make_eval_env
 
 	logging_callback = LoggingCallback(
 		action_chunk = cfg.act_steps, 
-		eval_episodes = int(cfg.num_evals / num_env_eval), 
+		eval_episodes = eval_episodes, 
 		log_freq=MAX_STEPS, 
 		use_wandb=cfg.use_wandb, 
-		eval_env=eval_env, 
+		eval_env=None, 
+		eval_env_fn=eval_env_fn,
 		eval_freq=cfg.eval_interval,
 		num_train_env=num_env,
 		num_eval_env=num_env_eval,
@@ -161,23 +220,38 @@ def main(cfg: OmegaConf):
 		deterministic_eval=cfg.deterministic_eval,
 	)
 
-	logging_callback.evaluate(model, deterministic=False)
-	if cfg.deterministic_eval:
-		logging_callback.evaluate(model, deterministic=True)
-	logging_callback.log_count += 1
+	if run_initial_eval and eval_episodes > 0:
+		logging_callback.evaluate(model, deterministic=False)
+		if cfg.deterministic_eval:
+			logging_callback.evaluate(model, deterministic=True)
+		logging_callback.log_count += 1
 
 	if cfg.load_offline_data:
+		phase_time = time.time()
 		load_offline_data(model, cfg.offline_data_path, num_env)
+		print(f"[timing] load_offline_data: {time.time() - phase_time:.1f}s")
 	if cfg.train.init_rollout_steps > 0:
+		print(
+			f"[setup] collecting initial rollouts: "
+			f"steps={cfg.train.init_rollout_steps}, n_envs={num_env}, act_steps={cfg.act_steps}"
+		)
+		phase_time = time.time()
 		collect_rollouts(model, env, cfg.train.init_rollout_steps, base_policy, cfg)	
 		logging_callback.set_timesteps(cfg.train.init_rollout_steps * num_env)
+		print(f"[timing] initial rollouts: {time.time() - phase_time:.1f}s")
 
 	callbacks = [checkpoint_callback, logging_callback]
 	# Train the agent
+	print(
+		f"[setup] starting learn: total_timesteps={total_timesteps}, "
+		f"batch_size={cfg.train.batch_size}, utd={cfg.train.utd}, "
+		f"noise_critic_grad_steps={cfg.train.noise_critic_grad_steps}"
+	)
 	model.learn(
-		total_timesteps=20000000,
+		total_timesteps=total_timesteps,
 		callback = callbacks
 	)
+	print(f"[timing] total runtime: {time.time() - start_time:.1f}s")
 
 	# Save the final model
 	if len(cfg.name) > 0:
@@ -185,6 +259,7 @@ def main(cfg: OmegaConf):
 
 	# Close environment and wandb
 	env.close()
+	logging_callback.close_eval_env()
 	if cfg.use_wandb:
 		wandb.finish()
 
