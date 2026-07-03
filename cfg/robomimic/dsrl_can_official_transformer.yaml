@@ -1,0 +1,93 @@
+defaults:
+  - _self_
+
+hydra:
+  run:
+    dir: ${logdir}
+
+name: robomimic_can_dsrl_official_transformer_${now:%Y-%m-%d}_${now:%H-%M-%S}_${seed}
+logdir: ${log_dir}/robomimic-dsrl/${name}/${now:%Y-%m-%d}_${now:%H-%M-%S}_${seed}
+offline_data_path: ./dppo/log/robomimic/can_test/train_offline.npz
+dppo_path: ./dppo
+
+# The official real-stanford checkpoint is trained on raw lowdim observations and
+# absolute 10-D actions: xyz + rotation_6d + gripper.
+normalization_path: null
+
+algorithm: dsrl_na # options are: dsrl_na, dsrl_sac
+
+seed: 1
+device: cuda:0
+use_wandb: True
+env_name: can
+log_dir: ./logs
+obs_dim: 46
+action_dim: 10
+cond_steps: 2
+act_steps: 8
+load_offline_data: False
+deterministic_eval: False
+run_initial_eval: False
+
+eval_interval: 300
+num_evals: 50
+save_model_interval: 10000
+save_replay_buffer: False
+
+env:
+  n_envs: 30
+  n_eval_envs: 10
+  name: ${env_name}
+  max_episode_steps: 400
+  reset_at_iteration: False
+  save_video: False
+  best_reward_threshold_for_success: 1
+  reward_offset: 1
+  wrappers:
+    robomimic_lowdim:
+      normalization_path: ${normalization_path}
+      low_dim_keys: ['object',
+                    'robot0_eef_pos',
+                    'robot0_eef_quat',
+                    'robot0_gripper_qpos']
+    multi_step:
+      n_obs_steps: ${cond_steps}
+      n_action_steps: ${act_steps}
+      max_episode_steps: ${env.max_episode_steps}
+      reset_within_step: True
+
+wandb:
+  project: dsrl
+  run: ${now:%H-%M-%S}_${name}
+  group: robomimic-can
+
+train:
+  tau: 0.005
+  actor_lr: 3e-4
+  batch_size: 256
+  train_freq: 1
+  utd: 20
+  noise_critic_grad_steps: 10
+  use_layer_norm: True
+  layer_size: 2048
+  num_layers: 3
+  discount: 0.99
+  ent_coef: -1
+  target_ent: 0.0
+  init_rollout_steps: 100
+  action_magnitude: 1.5
+  n_critics: 2
+  critic_backup_combine_type: min
+
+official_diffusion_policy:
+  abs_action: True
+  single_obs_dim: 23
+  obs_history_steps: 2
+
+model:
+  _target_: official_dp_adapter.OfficialDiffusionPolicyAdapter
+  checkpoint_path: /home/mlo/diffusion_policy/official_can_transformer_adapter_state.pt
+  device: ${device}
+  num_inference_steps: 8
+  sampler: ddim
+  clip_sample: True

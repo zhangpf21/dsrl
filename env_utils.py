@@ -9,13 +9,14 @@ import gymnasium
 from gymnasium import spaces
 from stable_baselines3.common.vec_env import VecEnvWrapper
 import json
+from scipy.spatial.transform import Rotation
 
 from dppo.env.gym_utils.wrapper import wrapper_dict
 import robomimic.utils.env_utils as EnvUtils
 import robomimic.utils.obs_utils as ObsUtils
 
 
-def make_robomimic_env(render=False, env='square', normalization_path=None, low_dim_keys=None, dppo_path=None):
+def make_robomimic_env(render=False, env='square', normalization_path=None, low_dim_keys=None, dppo_path=None, abs_action=False):
 	wrappers = OmegaConf.create({
 		'robomimic_lowdim': {
 			'normalization_path': normalization_path,
@@ -41,6 +42,13 @@ def make_robomimic_env(render=False, env='square', normalization_path=None, low_
 	with open(robomimic_env_cfg_path, "r") as f:
 		env_meta = json.load(f)
 	env_meta["reward_shaping"] = False
+	if abs_action:
+		controller_configs = env_meta["env_kwargs"].get("controller_configs")
+		if isinstance(controller_configs, list):
+			for controller_config in controller_configs:
+				controller_config["control_delta"] = False
+		elif isinstance(controller_configs, dict):
+			controller_configs["control_delta"] = False
 	env = EnvUtils.create_env_from_metadata(
 		env_meta=env_meta,
 		render=False,
@@ -51,6 +59,110 @@ def make_robomimic_env(render=False, env='square', normalization_path=None, low_
 	for wrapper, args in wrappers.items():
 		env = wrapper_dict[wrapper](env, **args)
 	return env
+
+
+def rotation_6d_to_axis_angle(rotation_6d):
+	rotation_6d = np.asarray(rotation_6d, dtype=np.float64)
+	a1 = rotation_6d[..., :3]
+	a2 = rotation_6d[..., 3:6]
+	b1 = a1 / np.maximum(np.linalg.norm(a1, axis=-1, keepdims=True), 1e-8)
+	b2 = a2 - np.sum(b1 * a2, axis=-1, keepdims=True) * b1
+	b2 = b2 / np.maximum(np.linalg.norm(b2, axis=-1, keepdims=True), 1e-8)
+	b3 = np.cross(b1, b2, axis=-1)
+	mat = np.stack((b1, b2, b3), axis=-2)
+	rotvec = Rotation.from_matrix(mat.reshape(-1, 3, 3)).as_rotvec()
+	return rotvec.reshape(rotation_6d.shape[:-1] + (3,)).astype(np.float32)
+
+
+class OfficialRobomimicAbsActionWrapper(gym.Env):
+	def __init__(self, env):
+		self.env = env
+		self.action_space = spaces.Box(
+			low=-np.ones(10, dtype=np.float32),
+			high=np.ones(10, dtype=np.float32),
+			dtype=np.float32,
+		)
+		self.observation_space = env.observation_space
+
+	def seed(self, seed=None):
+		return self.env.seed(seed=seed)
+
+	def reset(self, **kwargs):
+		return self.env.reset(**kwargs)
+
+	def step(self, action):
+		action = np.asarray(action, dtype=np.float32)
+		if action.shape[-1] != 10:
+			raise ValueError(f"Official transformer action must be 10-D, got shape {action.shape}")
+		pos = action[..., :3]
+		rot = rotation_6d_to_axis_angle(action[..., 3:9])
+		gripper = action[..., 9:10]
+		raw_action = np.concatenate([pos, rot, gripper], axis=-1).astype(np.float32)
+		return self.env.step(raw_action)
+
+	def render(self, **kwargs):
+		return self.env.render(**kwargs)
+
+	def close(self):
+		if hasattr(self.env, "close"):
+			return self.env.close()
+
+
+class ObservationHistoryWrapper(gym.Env):
+	def __init__(self, env, n_obs_steps, single_obs_dim=None):
+		self.env = env
+		self.n_obs_steps = int(n_obs_steps)
+		self.single_obs_dim = single_obs_dim
+		self.action_space = env.action_space
+		low = getattr(env.observation_space, "low", None)
+		high = getattr(env.observation_space, "high", None)
+		if low is None or high is None:
+			if single_obs_dim is None:
+				raise ValueError("single_obs_dim is required when the wrapped env has no Box observation space")
+			low = -np.inf * np.ones(single_obs_dim, dtype=np.float32)
+			high = np.inf * np.ones(single_obs_dim, dtype=np.float32)
+		else:
+			low = np.asarray(low, dtype=np.float32).reshape(-1)
+			high = np.asarray(high, dtype=np.float32).reshape(-1)
+			if single_obs_dim is None:
+				single_obs_dim = low.shape[0]
+		self.single_obs_dim = int(single_obs_dim)
+		self.observation_space = spaces.Box(
+			low=np.tile(low, self.n_obs_steps),
+			high=np.tile(high, self.n_obs_steps),
+			dtype=np.float32,
+		)
+		self.history = None
+
+	def _format_obs(self, obs):
+		obs = np.asarray(obs, dtype=np.float32).reshape(-1)
+		if obs.shape[0] != self.single_obs_dim:
+			raise ValueError(f"Expected obs dim {self.single_obs_dim}, got {obs.shape[0]}")
+		return obs
+
+	def _flatten_history(self):
+		return np.concatenate(self.history, axis=0).astype(np.float32)
+
+	def seed(self, seed=None):
+		return self.env.seed(seed=seed)
+
+	def reset(self, **kwargs):
+		obs = self._format_obs(self.env.reset(**kwargs))
+		self.history = [obs.copy() for _ in range(self.n_obs_steps)]
+		return self._flatten_history()
+
+	def step(self, action):
+		obs, reward, done, info = self.env.step(action)
+		obs = self._format_obs(obs)
+		self.history = self.history[1:] + [obs]
+		return self._flatten_history(), reward, done, info
+
+	def render(self, **kwargs):
+		return self.env.render(**kwargs)
+
+	def close(self):
+		if hasattr(self.env, "close"):
+			return self.env.close()
 
 
 class ObservationWrapperRobomimic(gym.Env):
@@ -81,6 +193,16 @@ class ObservationWrapperRobomimic(gym.Env):
 
 	def step(self, action):
 		raw_obs, reward, done, info = self.env.step(action)
+		info = dict(info)
+		success = None
+		if hasattr(self.env, "is_success"):
+			success = self.env.is_success()
+		elif hasattr(self.env, "env") and hasattr(self.env.env, "is_success"):
+			success = self.env.env.is_success()
+		if isinstance(success, dict):
+			info["is_success"] = bool(success.get("task", False))
+		elif success is not None:
+			info["is_success"] = bool(success)
 		reward = (reward - self.reward_offset)
 		obs = raw_obs['state'].flatten()
 		return obs, reward, done, info
@@ -176,7 +298,9 @@ class ActionChunkWrapper(gymnasium.Env):
 		obs = obs_[-1]
 		reward = sum(reward_)
 		done = np.max(done_)
-		info = info_[-1]
+		info = dict(info_[-1])
+		if any("is_success" in info_i for info_i in info_):
+			info["is_success"] = any(bool(info_i.get("is_success", False)) for info_i in info_)
 		if self.count >= self.max_episode_steps:
 			done = True
 		if done:

@@ -3,6 +3,7 @@ import wandb
 import numpy as np
 from stable_baselines3.common.callbacks import BaseCallback
 import hydra
+import time
 
 
 class DPPOBasePolicyWrapper:
@@ -74,7 +75,12 @@ class LoggingCallback(BaseCallback):
 				self.episode_lengths.append(info['episode']['l'])
 		rew = self.locals['rewards']
 		self.total_reward += np.mean(rew)
-		self.episode_success[rew > -self.rew_offset] = 1
+		for env_idx, info in enumerate(self.locals['infos']):
+			if 'is_success' in info:
+				if info['is_success']:
+					self.episode_success[env_idx] = 1
+			elif rew[env_idx] > -self.rew_offset:
+				self.episode_success[env_idx] = 1
 		self.episode_completed[self.locals['dones']] = 1
 		self.total_timesteps += self.action_chunk * self.model.n_envs
 		if self.log_freq > 0 and self.n_calls % self.log_freq == 0:
@@ -125,14 +131,21 @@ class LoggingCallback(BaseCallback):
 		if env is None:
 			return
 		with torch.no_grad():
+			eval_start = time.time()
+			print(
+				f"[eval] start: episodes={self.eval_episodes}, "
+				f"n_envs={self.num_eval_env}, max_steps={self.max_steps}, "
+				f"algorithm={self.algorithm}, deterministic={deterministic}"
+			)
 			success = []
 			rew_total, total_ep = 0, 0
 			rew_ep = np.zeros(self.num_eval_env)
 			for i in range(self.eval_episodes):
+				episode_start = time.time()
 				obs = env.reset()
 				success_i = np.zeros(obs.shape[0])
 				r = []
-				for _ in range(self.max_steps):
+				for step_idx in range(self.max_steps):
 					if self.algorithm == 'dsrl_sac':
 						action, _ = agent.predict(obs, deterministic=deterministic)
 					elif self.algorithm == 'dsrl_na':
@@ -143,10 +156,23 @@ class LoggingCallback(BaseCallback):
 					rew_total += sum(rew_ep[done])
 					rew_ep[done] = 0 
 					total_ep += np.sum(done)
-					success_i[reward > -self.rew_offset] = 1
+					for env_idx, info_i in enumerate(info):
+						if 'is_success' in info_i:
+							if info_i['is_success']:
+								success_i[env_idx] = 1
+						elif reward[env_idx] > -self.rew_offset:
+							success_i[env_idx] = 1
 					r.append(reward)
+					if (step_idx + 1) % 10 == 0 or (step_idx + 1) == self.max_steps:
+						print(
+							f"[eval] episode {i}: step {step_idx + 1}/{self.max_steps}, "
+							f"elapsed={time.time() - episode_start:.1f}s"
+						)
 				success.append(success_i.mean())
-				print(f'eval episode {i} at timestep {self.total_timesteps}')
+				print(
+					f"eval episode {i} at timestep {self.total_timesteps}; "
+					f"episode_time={time.time() - episode_start:.1f}s"
+				)
 			success_rate = np.mean(success)
 			if total_ep > 0:
 				avg_rew = rew_total / total_ep
@@ -165,6 +191,7 @@ class LoggingCallback(BaseCallback):
 						f"{name}/reward": avg_rew,
 						f"{name}/timesteps": self.total_timesteps,
 					}, step=self.log_count)
+			print(f"[eval] done: total_time={time.time() - eval_start:.1f}s, success_rate={success_rate:.3f}, reward={avg_rew:.3f}")
 
 	def close_eval_env(self):
 		if self.eval_env is not None:
@@ -178,13 +205,26 @@ class LoggingCallback(BaseCallback):
 
 def collect_rollouts(model, env, num_steps, base_policy, cfg):
 	obs = env.reset()
+	rollout_start = time.time()
+	progress_interval = max(1, min(10, int(num_steps / 20) if num_steps > 0 else 1))
+	print(
+		f"[rollout] start: chunks={num_steps}, n_envs={cfg.env.n_envs}, "
+		f"act_steps={cfg.act_steps}, action_dim={cfg.action_dim}"
+	)
 	for i in range(num_steps):
+		iter_start = time.time()
+		if i == 0:
+			print("[rollout] running first diffusion-policy chunk; this includes CUDA/model warmup")
 		noise = torch.randn(cfg.env.n_envs, cfg.act_steps, cfg.action_dim).to(device=cfg.device)
 		if cfg.algorithm == 'dsrl_sac':
 			noise[noise < -cfg.train.action_magnitude] = -cfg.train.action_magnitude
 			noise[noise > cfg.train.action_magnitude] = cfg.train.action_magnitude
+		policy_start = time.time()
 		action = base_policy(torch.tensor(obs, device=cfg.device, dtype=torch.float32), noise)
+		policy_time = time.time() - policy_start
+		env_start = time.time()
 		next_obs, reward, done, info = env.step(action)
+		env_time = time.time() - env_start
 		if cfg.algorithm == 'dsrl_na':
 			action_store = action
 		elif cfg.algorithm == 'dsrl_sac':
@@ -199,8 +239,15 @@ def collect_rollouts(model, env, num_steps, base_policy, cfg):
 				reward=reward,
 				done=done,
 				infos=info,
-			)
+		)
 		obs = next_obs
+		if i < 5 or (i + 1) % progress_interval == 0 or (i + 1) == num_steps:
+			print(
+				f"[rollout] {i + 1}/{num_steps} chunks, "
+				f"env_steps={(i + 1) * cfg.env.n_envs * cfg.act_steps}, "
+				f"policy={policy_time:.2f}s, env={env_time:.2f}s, "
+				f"iter={time.time() - iter_start:.2f}s, elapsed={time.time() - rollout_start:.1f}s"
+			)
 	model.replay_buffer.final_offline_step()
 	
 

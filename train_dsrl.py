@@ -41,7 +41,7 @@ from stable_baselines3 import SAC, DSRL
 from stable_baselines3.common.callbacks import CheckpointCallback, BaseCallback
 from stable_baselines3.common.env_util import make_vec_env
 from stable_baselines3.common.vec_env import SubprocVecEnv, DummyVecEnv
-from env_utils import DiffusionPolicyEnvWrapper, ObservationWrapperRobomimic, ObservationWrapperGym, ActionChunkWrapper, make_robomimic_env
+from env_utils import DiffusionPolicyEnvWrapper, ObservationWrapperRobomimic, ObservationWrapperGym, ActionChunkWrapper, make_robomimic_env, OfficialRobomimicAbsActionWrapper, ObservationHistoryWrapper
 from utils import load_base_policy, load_offline_data, collect_rollouts, LoggingCallback
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
@@ -81,6 +81,9 @@ def main(cfg: OmegaConf):
 		)
 
 	MAX_STEPS = int(cfg.env.max_episode_steps / cfg.act_steps)
+	official_abs_action = bool(OmegaConf.select(cfg, "official_diffusion_policy.abs_action", default=False))
+	obs_history_steps = int(OmegaConf.select(cfg, "official_diffusion_policy.obs_history_steps", default=1))
+	single_obs_dim = int(OmegaConf.select(cfg, "official_diffusion_policy.single_obs_dim", default=cfg.obs_dim))
 
 	num_env = cfg.env.n_envs
 	def make_env():
@@ -93,8 +96,13 @@ def main(cfg: OmegaConf):
 			env = gym.make(cfg.env_name)
 			env = ObservationWrapperGym(env, cfg.normalization_path)
 		elif cfg.env_name in ['lift', 'can', 'square', 'transport']:
-			env = make_robomimic_env(env=cfg.env_name, normalization_path=cfg.normalization_path, low_dim_keys=cfg.env.wrappers.robomimic_lowdim.low_dim_keys, dppo_path=cfg.dppo_path)
+			normalization_path = None if official_abs_action else cfg.normalization_path
+			env = make_robomimic_env(env=cfg.env_name, normalization_path=normalization_path, low_dim_keys=cfg.env.wrappers.robomimic_lowdim.low_dim_keys, dppo_path=cfg.dppo_path, abs_action=official_abs_action)
 			env = ObservationWrapperRobomimic(env, reward_offset=cfg.env.reward_offset)
+			if official_abs_action:
+				env = OfficialRobomimicAbsActionWrapper(env)
+			if obs_history_steps > 1:
+				env = ObservationHistoryWrapper(env, obs_history_steps, single_obs_dim=single_obs_dim)
 		env = ActionChunkWrapper(env, cfg, max_episode_steps=cfg.env.max_episode_steps)
 		return env
 
@@ -126,6 +134,7 @@ def main(cfg: OmegaConf):
 		model = SAC(
 			"MlpPolicy",
 			env,
+			device=cfg.device,
 			learning_rate=cfg.train.actor_lr,
 			buffer_size=20000000,      # Replay buffer size
 			learning_starts=1,    # How many steps before learning starts (total steps for all env combined)
@@ -149,6 +158,7 @@ def main(cfg: OmegaConf):
 		model = DSRL(
 			"MlpPolicy",
 			env,
+			device=cfg.device,
 			learning_rate=cfg.train.actor_lr,
 			buffer_size=10000000,      # Replay buffer size
 			learning_starts=1,    # How many steps before learning starts (total steps for all env combined)
