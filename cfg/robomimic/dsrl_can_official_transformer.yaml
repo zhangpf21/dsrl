@@ -29,14 +29,14 @@ load_offline_data: False
 deterministic_eval: False
 run_initial_eval: False
 
-eval_interval: 300
-num_evals: 50
+eval_interval: 250
+num_evals: 100
 save_model_interval: 10000
 save_replay_buffer: False
 
 env:
-  n_envs: 30
-  n_eval_envs: 10
+  n_envs: 50
+  n_eval_envs: 25
   name: ${env_name}
   max_episode_steps: 400
   reset_at_iteration: False
@@ -86,7 +86,7 @@ official_diffusion_policy:
 
 model:
   _target_: official_dp_adapter.OfficialDiffusionPolicyAdapter
-  checkpoint_path: /home/mlo/diffusion_policy/official_can_transformer_adapter_state.pt
+  checkpoint_path: /home/mlo/diffusion_policy/can_transformer_epoch0175_adapter_state.pt
   device: ${device}
   num_inference_steps: 8
   sampler: ddim
