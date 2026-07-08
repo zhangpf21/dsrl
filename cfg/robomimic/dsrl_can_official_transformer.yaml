@@ -24,7 +24,7 @@ log_dir: ./logs
 obs_dim: 46
 action_dim: 10
 cond_steps: 2
-act_steps: 8
+act_steps: 4
 load_offline_data: False
 deterministic_eval: False
 run_initial_eval: False
@@ -86,7 +86,7 @@ official_diffusion_policy:
 
 model:
   _target_: official_dp_adapter.OfficialDiffusionPolicyAdapter
-  checkpoint_path: /home/mlo/diffusion_policy/can_transformer_epoch0175_adapter_state.pt
+  checkpoint_path: /home/mlo/diffusion_policy/can_transformer_act4_epoch0175_adapter_state.pt
   device: ${device}
   num_inference_steps: 8
   sampler: ddim
