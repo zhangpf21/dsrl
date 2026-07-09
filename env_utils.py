@@ -319,11 +319,48 @@ class DiffusionPolicyEnvWrapper(VecEnvWrapper):
 		super().__init__(env)
 		self.action_horizon = cfg.act_steps
 		self.action_dim = cfg.action_dim
-		self.action_space = spaces.Box(
-			low=-cfg.train.action_magnitude*np.ones(self.action_dim*self.action_horizon),
-			high=cfg.train.action_magnitude*np.ones(self.action_dim*self.action_horizon),
-			dtype=np.float32
-		)
+		self.adapter_enabled = bool(OmegaConf.select(cfg, "adapter.enabled", default=False))
+		self.adapter_actor = None
+		self.adapter_scale = float(OmegaConf.select(cfg, "adapter.injection_scale", default=0.0))
+		if self.adapter_enabled:
+			self.adapter_latent_steps = int(OmegaConf.select(cfg, "adapter.latent_steps", default=1))
+			self.adapter_noise_steps = int(OmegaConf.select(cfg, "adapter.noise_steps", default=self.action_horizon))
+			self.adapter_noise_magnitude = float(
+				OmegaConf.select(cfg, "adapter.noise_magnitude", default=cfg.train.action_magnitude)
+			)
+			self.adapter_control_dim = int(OmegaConf.select(cfg, "adapter.control_dim", default=16))
+			self.adapter_gate_dim = int(OmegaConf.select(cfg, "adapter.gate_dim", default=1))
+			self.adapter_control_action_dim = self.adapter_control_dim + self.adapter_gate_dim
+			noise_low = -self.adapter_noise_magnitude * np.ones(
+				self.adapter_noise_steps * self.action_dim,
+				dtype=np.float32,
+			)
+			noise_high = self.adapter_noise_magnitude * np.ones(
+				self.adapter_noise_steps * self.action_dim,
+				dtype=np.float32,
+			)
+			control_low = -np.ones(
+				self.adapter_latent_steps * self.adapter_control_action_dim,
+				dtype=np.float32,
+			)
+			control_high = np.ones(
+				self.adapter_latent_steps * self.adapter_control_action_dim,
+				dtype=np.float32,
+			)
+			self.action_space = spaces.Box(
+				low=np.concatenate([noise_low, control_low]),
+				high=np.concatenate([noise_high, control_high]),
+				dtype=np.float32,
+			)
+		else:
+			self.adapter_latent_steps = self.action_horizon
+			self.adapter_noise_steps = self.action_horizon
+			self.adapter_control_action_dim = self.action_dim
+			self.action_space = spaces.Box(
+				low=-cfg.train.action_magnitude*np.ones(self.action_dim*self.action_horizon),
+				high=cfg.train.action_magnitude*np.ones(self.action_dim*self.action_horizon),
+				dtype=np.float32
+			)
 		self.obs_dim = cfg.obs_dim
 		self.observation_space = spaces.Box(
 			low=-np.ones(self.obs_dim),
@@ -335,10 +372,41 @@ class DiffusionPolicyEnvWrapper(VecEnvWrapper):
 		self.base_policy = base_policy
 		self.obs = None
 
+	def set_adapter_actor(self, actor):
+		self.adapter_actor = actor
+
 	def step_async(self, actions):
 		actions = torch.tensor(actions, device=self.device, dtype=torch.float32)
-		actions = actions.view(-1, self.action_horizon, self.action_dim)
-		diffused_actions = self.base_policy(self.obs, actions)
+		if self.adapter_enabled:
+			if self.adapter_actor is None:
+				raise RuntimeError("Adapter conditioning is enabled, but no adapter actor was attached to the env wrapper.")
+			actor_device = next(self.adapter_actor.parameters()).device
+			latent_actions = actions.to(actor_device).view(actions.shape[0], -1)
+			with torch.no_grad():
+				noise, adapter_feature, adapter_gate = self.adapter_actor.pack_adapter_action(latent_actions)
+				if noise.shape[1] == 1:
+					noise = noise.repeat(1, self.action_horizon, 1)
+				elif noise.shape[1] != self.action_horizon:
+					raise ValueError(
+						f"Adapter latent steps must be 1 or {self.action_horizon}, got {noise.shape[1]}"
+					)
+				if adapter_feature.shape[1] == 1:
+					adapter_feature = adapter_feature.repeat(1, self.action_horizon, 1)
+					adapter_gate = adapter_gate.repeat(1, self.action_horizon, 1)
+				elif adapter_feature.shape[1] != self.action_horizon:
+					raise ValueError(
+						f"Adapter control steps must be 1 or {self.action_horizon}, got {adapter_feature.shape[1]}"
+					)
+				diffused_actions = self.base_policy(
+					self.obs,
+					noise.to(self.device),
+					adapter_feature=adapter_feature.to(self.device),
+					adapter_gate=adapter_gate.to(self.device),
+					adapter_scale=self.adapter_scale,
+				)
+		else:
+			actions = actions.view(-1, self.action_horizon, self.action_dim)
+			diffused_actions = self.base_policy(self.obs, actions)
 		self.venv.step_async(diffused_actions)
 
 	def step_wait(self):

@@ -141,6 +141,9 @@ class OfficialTransformerForDiffusion(nn.Module):
 		sample: torch.Tensor,
 		timestep: Union[torch.Tensor, float, int],
 		cond: Optional[torch.Tensor] = None,
+		adapter_feature: Optional[torch.Tensor] = None,
+		adapter_gate: Optional[torch.Tensor] = None,
+		adapter_scale: float = 0.0,
 	):
 		if not torch.is_tensor(timestep):
 			timestep = torch.tensor([timestep], dtype=torch.long, device=sample.device)
@@ -173,6 +176,26 @@ class OfficialTransformerForDiffusion(nn.Module):
 				tgt_mask=self.mask,
 				memory_mask=self.memory_mask,
 			)
+
+		if adapter_feature is not None:
+			if adapter_feature.shape[:2] != x.shape[:2]:
+				raise ValueError(
+					f"adapter_feature shape {tuple(adapter_feature.shape)} must match "
+					f"hidden token shape (*, {x.shape[1]}, {x.shape[2]})"
+				)
+			if adapter_feature.shape[-1] != x.shape[-1]:
+				raise ValueError(
+					f"adapter_feature dim {adapter_feature.shape[-1]} does not match "
+					f"Transformer hidden dim {x.shape[-1]}"
+				)
+			if adapter_gate is None:
+				adapter_gate = torch.ones((*adapter_feature.shape[:-1], 1), device=x.device, dtype=x.dtype)
+			if adapter_gate.shape[:2] != x.shape[:2]:
+				raise ValueError(
+					f"adapter_gate shape {tuple(adapter_gate.shape)} must match "
+					f"hidden token shape (*, {x.shape[1]}, 1)"
+				)
+			x = x + float(adapter_scale) * adapter_gate.to(dtype=x.dtype) * torch.tanh(adapter_feature.to(dtype=x.dtype))
 
 		x = self.ln_f(x)
 		return self.head(x)
@@ -225,6 +248,7 @@ class OfficialDiffusionPolicyAdapter(nn.Module):
 		self.num_train_timesteps = int(cfg["num_train_timesteps"])
 		self.num_inference_steps = int(num_inference_steps or self.num_train_timesteps)
 		self.clip_sample = bool(clip_sample)
+		self.hidden_dim = int(cfg["n_emb"])
 
 		self.model = OfficialTransformerForDiffusion(
 			input_dim=int(cfg["input_dim"]),
@@ -306,7 +330,24 @@ class OfficialDiffusionPolicyAdapter(nn.Module):
 			trajectory[:, self.end :] = noise_action[:, -1:]
 		return trajectory
 
-	def _ddim_sample(self, trajectory, obs_cond):
+	def _format_adapter_trajectory(self, value, feature_dim):
+		if value is None:
+			return None
+		if value.ndim == 2:
+			value = value.unsqueeze(1)
+		if value.ndim != 3 or value.shape[-1] != feature_dim:
+			raise ValueError(f"Unexpected adapter tensor shape {tuple(value.shape)}")
+		if value.shape[1] == self.horizon:
+			return value
+		if value.shape[1] == 1:
+			value = value.repeat(1, self.n_action_steps, 1)
+		if value.shape[1] != self.n_action_steps:
+			raise ValueError(f"Expected 1, {self.n_action_steps}, or {self.horizon} adapter steps, got {value.shape[1]}")
+		trajectory = value.new_zeros(value.shape[0], self.horizon, feature_dim)
+		trajectory[:, self.start : self.end] = value
+		return trajectory
+
+	def _ddim_sample(self, trajectory, obs_cond, adapter_feature=None, adapter_gate=None, adapter_scale: float = 0.0):
 		timesteps = torch.linspace(
 			self.num_train_timesteps - 1,
 			0,
@@ -316,7 +357,14 @@ class OfficialDiffusionPolicyAdapter(nn.Module):
 		)
 		for i, t in enumerate(timesteps):
 			t_batch = t.expand(trajectory.shape[0])
-			model_output = self.model(trajectory, t_batch, obs_cond)
+			model_output = self.model(
+				trajectory,
+				t_batch,
+				obs_cond,
+				adapter_feature=adapter_feature,
+				adapter_gate=adapter_gate,
+				adapter_scale=adapter_scale,
+			)
 			alpha_prod_t = self.alphas_cumprod[t]
 			if i + 1 < len(timesteps):
 				alpha_prod_prev = self.alphas_cumprod[timesteps[i + 1]]
@@ -332,9 +380,24 @@ class OfficialDiffusionPolicyAdapter(nn.Module):
 	def forward(self, cond, deterministic: bool = True):
 		obs = cond["state"].to(device=self.device, dtype=torch.float32)
 		noise_action = cond["noise_action"].to(device=self.device, dtype=torch.float32)
+		adapter_feature = cond.get("adapter_feature", None)
+		adapter_gate = cond.get("adapter_gate", None)
+		adapter_scale = float(cond.get("adapter_scale", 0.0))
+		if adapter_feature is not None:
+			adapter_feature = adapter_feature.to(device=self.device, dtype=torch.float32)
+			adapter_feature = self._format_adapter_trajectory(adapter_feature, self.hidden_dim)
+		if adapter_gate is not None:
+			adapter_gate = adapter_gate.to(device=self.device, dtype=torch.float32)
+			adapter_gate = self._format_adapter_trajectory(adapter_gate, 1)
 		obs_cond = self._format_obs(obs)
 		trajectory = self._format_initial_trajectory(noise_action)
-		trajectory = self._ddim_sample(trajectory, obs_cond)
+		trajectory = self._ddim_sample(
+			trajectory,
+			obs_cond,
+			adapter_feature=adapter_feature,
+			adapter_gate=adapter_gate,
+			adapter_scale=adapter_scale,
+		)
 		normalized_action = trajectory[:, self.start : self.end]
 		action = (normalized_action - self.action_offset) / self.action_scale
 		return Sample(action, None)

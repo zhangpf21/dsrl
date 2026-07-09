@@ -5,7 +5,7 @@ hydra:
   run:
     dir: ${logdir}
 
-name: robomimic_can_dsrl_official_transformer_${now:%Y-%m-%d}_${now:%H-%M-%S}_${seed}
+name: robomimic_can_dsrl_official_transformer_adapter_${now:%Y-%m-%d}_${now:%H-%M-%S}_${seed}
 logdir: ${log_dir}/robomimic-dsrl/${name}/${now:%Y-%m-%d}_${now:%H-%M-%S}_${seed}
 offline_data_path: ./dppo/log/robomimic/can_test/train_offline.npz
 dppo_path: ./dppo
@@ -14,7 +14,7 @@ dppo_path: ./dppo
 # absolute 10-D actions: xyz + rotation_6d + gripper.
 normalization_path: null
 
-algorithm: dsrl_na # options are: dsrl_na, dsrl_sac
+algorithm: dsrl_sac # options are: dsrl_na, dsrl_sac
 
 seed: 1
 device: cuda:0
@@ -63,21 +63,43 @@ wandb:
 
 train:
   tau: 0.005
-  actor_lr: 3e-4
+  actor_lr: 5e-5
   batch_size: 256
   train_freq: 1
-  utd: 20
+  utd: 1
   noise_critic_grad_steps: 10
   use_layer_norm: True
   layer_size: 2048
   num_layers: 3
   discount: 0.99
   ent_coef: -1
-  target_ent: 0.0
+  target_ent: -10.0
   init_rollout_steps: 100
   action_magnitude: 1.5
-  n_critics: 2
+  action_norm_regularization: 1.0
+  n_critics: 4
   critic_backup_combine_type: min
+
+adapter:
+  enabled: True
+  # pi0-style compressed control: actor learns one latent step and the wrapper
+  # repeats adapter controls across the 4-step Transformer DP action chunk.
+  # Keep diffusion noise per action step; repeating noise breaks the act4 base policy.
+  latent_steps: 1
+  noise_steps: 4
+  noise_magnitude: 1.0
+  log_std_init: -2.0
+  control_dim: 16
+  gate_dim: 1
+  feature_dim: 256
+  hidden_dim: 128
+  feature_scale: 0.05
+  gate_max: 0.05
+  gate_logit_scale: 5.0
+  gate_logit_bias: -2.5
+  injection_scale: 5e-4
+  l2_coef: 1.0
+  gate_l1_coef: 1.0
 
 official_diffusion_policy:
   abs_action: True

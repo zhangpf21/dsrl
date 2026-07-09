@@ -4,17 +4,31 @@ import numpy as np
 from stable_baselines3.common.callbacks import BaseCallback
 import hydra
 import time
+from omegaconf import OmegaConf
 
 
 class DPPOBasePolicyWrapper:
 	def __init__(self, base_policy):
 		self.base_policy = base_policy
 		
-	def __call__(self, obs, initial_noise, return_numpy=True):
+	def __call__(
+		self,
+		obs,
+		initial_noise,
+		return_numpy=True,
+		adapter_feature=None,
+		adapter_gate=None,
+		adapter_scale=0.0,
+	):
 		cond = {
 			"state": obs,
 			"noise_action": initial_noise,
 		}
+		if adapter_feature is not None:
+			cond["adapter_feature"] = adapter_feature
+			cond["adapter_scale"] = adapter_scale
+		if adapter_gate is not None:
+			cond["adapter_gate"] = adapter_gate
 		with torch.no_grad():
 			samples = self.base_policy(cond=cond, deterministic=True)
 		diffused_actions = (samples.trajectories.detach())
@@ -103,6 +117,10 @@ class LoggingCallback(BaseCallback):
 						"train/critic_loss",
 						"train/ent_coef_loss",
 						"train/noise_critic_loss",
+						"train/adapter_l2",
+						"train/adapter_gate_l1",
+						"train/adapter_feature_norm",
+						"train/adapter_gate_mean",
 					]:
 						if key in logger_values:
 							log_data[key] = logger_values[key]
@@ -215,12 +233,31 @@ def collect_rollouts(model, env, num_steps, base_policy, cfg):
 		iter_start = time.time()
 		if i == 0:
 			print("[rollout] running first diffusion-policy chunk; this includes CUDA/model warmup")
-		noise = torch.randn(cfg.env.n_envs, cfg.act_steps, cfg.action_dim).to(device=cfg.device)
-		if cfg.algorithm == 'dsrl_sac':
-			noise[noise < -cfg.train.action_magnitude] = -cfg.train.action_magnitude
-			noise[noise > cfg.train.action_magnitude] = cfg.train.action_magnitude
 		policy_start = time.time()
-		action = base_policy(torch.tensor(obs, device=cfg.device, dtype=torch.float32), noise)
+		if cfg.algorithm == 'dsrl_sac':
+			if bool(OmegaConf.select(cfg, "adapter.enabled", default=False)):
+				latent_steps = int(OmegaConf.select(cfg, "adapter.latent_steps", default=1))
+				noise_steps = int(OmegaConf.select(cfg, "adapter.noise_steps", default=cfg.act_steps))
+				noise_magnitude = float(OmegaConf.select(cfg, "adapter.noise_magnitude", default=cfg.train.action_magnitude))
+				control_dim = int(OmegaConf.select(cfg, "adapter.control_dim", default=16))
+				gate_dim = int(OmegaConf.select(cfg, "adapter.gate_dim", default=1))
+				noise = torch.randn(cfg.env.n_envs, noise_steps, cfg.action_dim, device=cfg.device)
+				noise = noise.clamp(-noise_magnitude, noise_magnitude)
+				control = torch.zeros(cfg.env.n_envs, latent_steps, control_dim, device=cfg.device)
+				gate_code = -torch.ones(cfg.env.n_envs, latent_steps, gate_dim, device=cfg.device)
+				latent_action = torch.cat([
+					noise.reshape(cfg.env.n_envs, -1),
+					control.reshape(cfg.env.n_envs, -1),
+					gate_code.reshape(cfg.env.n_envs, -1),
+				], dim=-1)
+				action = latent_action.detach().cpu().numpy()
+			else:
+				noise = torch.randn(cfg.env.n_envs, cfg.act_steps, cfg.action_dim).to(device=cfg.device)
+				noise = noise.clamp(-cfg.train.action_magnitude, cfg.train.action_magnitude)
+				action = noise.reshape(cfg.env.n_envs, cfg.act_steps * cfg.action_dim).detach().cpu().numpy()
+		else:
+			noise = torch.randn(cfg.env.n_envs, cfg.act_steps, cfg.action_dim).to(device=cfg.device)
+			action = base_policy(torch.tensor(obs, device=cfg.device, dtype=torch.float32), noise)
 		policy_time = time.time() - policy_start
 		env_start = time.time()
 		next_obs, reward, done, info = env.step(action)
@@ -228,10 +265,13 @@ def collect_rollouts(model, env, num_steps, base_policy, cfg):
 		if cfg.algorithm == 'dsrl_na':
 			action_store = action
 		elif cfg.algorithm == 'dsrl_sac':
-			action_store = noise.detach().cpu().numpy()
-		action_store = action_store.reshape(-1, action_store.shape[1] * action_store.shape[2])
-		if cfg.algorithm == 'dsrl_sac':
-			action_store = model.policy.scale_action(action_store)
+			action_store = model.policy.scale_action(action)
+			if getattr(model.actor, "use_adapter_conditioning", False):
+				with torch.no_grad():
+					action_tensor = torch.as_tensor(action_store, device=model.device, dtype=torch.float32)
+					action_store = model.actor.critic_adapter_action(action_tensor).cpu().numpy()
+		if cfg.algorithm == 'dsrl_na':
+			action_store = action_store.reshape(-1, action_store.shape[1] * action_store.shape[2])
 		model.replay_buffer.add(
 				obs=obs,
 				next_obs=next_obs,

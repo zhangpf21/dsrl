@@ -122,13 +122,41 @@ def main(cfg: OmegaConf):
 	net_arch = []
 	for _ in range(cfg.train.num_layers):
 		net_arch.append(cfg.train.layer_size)
+	use_adapter = cfg.algorithm == 'dsrl_sac' and bool(OmegaConf.select(cfg, "adapter.enabled", default=False))
+	log_std_init = (
+		float(OmegaConf.select(cfg, "adapter.log_std_init", default=0.0))
+		if use_adapter
+		else 0.0
+	)
 	policy_kwargs = dict(
 		net_arch=dict(pi=net_arch, qf=net_arch),
 		activation_fn=torch.nn.Tanh,
-		log_std_init=0.0,
+		log_std_init=log_std_init,
 		post_linear_modules=post_linear_modules,
 		n_critics=cfg.train.n_critics,
 	)
+	if use_adapter:
+		adapter_feature_dim = int(
+			OmegaConf.select(
+				cfg,
+				"adapter.feature_dim",
+				default=getattr(base_policy.base_policy, "hidden_dim", 256),
+			)
+		)
+		policy_kwargs["adapter_kwargs"] = dict(
+			enabled=True,
+			latent_steps=int(OmegaConf.select(cfg, "adapter.latent_steps", default=1)),
+			noise_steps=int(OmegaConf.select(cfg, "adapter.noise_steps", default=cfg.act_steps)),
+			noise_dim=int(cfg.action_dim),
+			control_dim=int(OmegaConf.select(cfg, "adapter.control_dim", default=16)),
+			gate_dim=int(OmegaConf.select(cfg, "adapter.gate_dim", default=1)),
+			feature_dim=adapter_feature_dim,
+			hidden_dim=int(OmegaConf.select(cfg, "adapter.hidden_dim", default=128)),
+			feature_scale=float(OmegaConf.select(cfg, "adapter.feature_scale", default=0.25)),
+			gate_max=float(OmegaConf.select(cfg, "adapter.gate_max", default=0.2)),
+			gate_logit_scale=float(OmegaConf.select(cfg, "adapter.gate_logit_scale", default=5.0)),
+			gate_logit_bias=float(OmegaConf.select(cfg, "adapter.gate_logit_bias", default=-2.5)),
+		)
 	phase_time = time.time()
 	if cfg.algorithm == 'dsrl_sac':
 		model = SAC(
@@ -153,6 +181,9 @@ def main(cfg: OmegaConf):
 			tensorboard_log=cfg.logdir,
 			verbose=1,
 			policy_kwargs=policy_kwargs,
+			action_norm_regularization=float(OmegaConf.select(cfg, "train.action_norm_regularization", default=0.0)),
+			adapter_l2_coef=float(OmegaConf.select(cfg, "adapter.l2_coef", default=0.0)),
+			adapter_gate_l1_coef=float(OmegaConf.select(cfg, "adapter.gate_l1_coef", default=0.0)),
 		)
 	elif cfg.algorithm == 'dsrl_na':
 		model = DSRL(
@@ -182,6 +213,8 @@ def main(cfg: OmegaConf):
 			noise_critic_grad_steps=cfg.train.noise_critic_grad_steps,
 			critic_backup_combine_type=cfg.train.critic_backup_combine_type,
 		)
+	if cfg.algorithm == 'dsrl_sac' and hasattr(env, "set_adapter_actor"):
+		env.set_adapter_actor(model.actor)
 	print(f"[timing] RL model setup: {time.time() - phase_time:.1f}s")
 
 	checkpoint_callback = CheckpointCallback(
@@ -208,6 +241,8 @@ def main(cfg: OmegaConf):
 			eval_env = make_vec_env(make_env, n_envs=num_env_eval, vec_env_cls=SubprocVecEnv)
 			if cfg.algorithm == 'dsrl_sac':
 				eval_env = DiffusionPolicyEnvWrapper(eval_env, cfg, base_policy)
+				if hasattr(eval_env, "set_adapter_actor"):
+					eval_env.set_adapter_actor(model.actor)
 			eval_env.seed(cfg.seed + num_env + 1)
 			print(f"[timing] eval env setup: {time.time() - phase_time:.1f}s")
 			return eval_env
