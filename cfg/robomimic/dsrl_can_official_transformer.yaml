@@ -29,7 +29,7 @@ load_offline_data: False
 deterministic_eval: False
 run_initial_eval: False
 
-eval_interval: 250
+eval_interval: 1000
 num_evals: 100
 save_model_interval: 10000
 save_replay_buffer: False
@@ -98,18 +98,19 @@ adapter:
   gate_dim: 1
   feature_dim: 256
   hidden_dim: 128
-  feature_init_std: 1e-3
-  feature_scale: 0.05
-  gate_max: 0.05
+  # Match the validated pi0 adapter: start with a zero residual head, then
+  # jointly learn feature and gate under bounded, weakly regularized injection.
+  feature_init_std: 0.0
+  feature_scale: 0.25
+  gate_max: 0.2
   gate_logit_scale: 5.0
   gate_logit_bias: -2.5
   injection_scale: 5e-4
-  l2_coef: 1.0
-  gate_l1_coef: 1.0
-  # Keep DSRL noise learning unchanged while introducing adapter control slowly.
-  warmup_steps: 50000
-  ramp_steps: 50000
-  gradient_scale: 0.05
+  l2_coef: 5e-3
+  gate_l1_coef: 1e-3
+  warmup_steps: 0
+  ramp_steps: 0
+  gradient_scale: 1.0
 
 official_diffusion_policy:
   abs_action: True
