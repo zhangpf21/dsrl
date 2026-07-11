@@ -1,3 +1,4 @@
+import os
 import torch
 import wandb
 import numpy as np
@@ -59,6 +60,7 @@ class LoggingCallback(BaseCallback):
 		algorithm='dsrl_sac',
 		max_steps=-1,
 		deterministic_eval=False,
+		best_model_save_path=None,
 	):
 		super().__init__(verbose)
 		self.action_chunk = action_chunk
@@ -81,6 +83,9 @@ class LoggingCallback(BaseCallback):
 		self.algorithm = algorithm
 		self.max_steps = max_steps
 		self.deterministic_eval = deterministic_eval
+		self.best_model_save_path = best_model_save_path
+		self.best_eval_success = -np.inf
+		self.best_eval_reward = -np.inf
 
 	def _on_step(self):
 		for info in self.locals['infos']:
@@ -115,12 +120,25 @@ class LoggingCallback(BaseCallback):
 						"train/ent_coef",
 						"train/actor_loss",
 						"train/critic_loss",
+						"train/critic_loss_per_q",
+						"train/action_l2",
+						"train/qf_pi",
 						"train/ent_coef_loss",
 						"train/noise_critic_loss",
 						"train/adapter_l2",
 						"train/adapter_gate_l1",
 						"train/adapter_feature_norm",
 						"train/adapter_gate_mean",
+						"train/adapter_effective_delta_norm",
+						"train/noise_l2",
+						"train/control_code_l2",
+						"train/noise_saturation_rate",
+						"train/control_code_saturation_rate",
+						"train/gate_code_mean",
+						"train/gate_code_saturation_rate",
+						"train/adapter_runtime_scale",
+						"train/noise_log_prob",
+						"train/adapter_log_prob",
 					]:
 						if key in logger_values:
 							log_data[key] = logger_values[key]
@@ -156,11 +174,16 @@ class LoggingCallback(BaseCallback):
 				f"algorithm={self.algorithm}, deterministic={deterministic}"
 			)
 			success = []
+			adapter_diagnostics = []
 			rew_total, total_ep = 0, 0
 			rew_ep = np.zeros(self.num_eval_env)
 			for i in range(self.eval_episodes):
 				episode_start = time.time()
 				obs = env.reset()
+				if hasattr(agent, "adapter_action_diagnostics"):
+					diagnostics = agent.adapter_action_diagnostics(obs, deterministic=deterministic)
+					if diagnostics is not None:
+						adapter_diagnostics.append(diagnostics)
 				success_i = np.zeros(obs.shape[0])
 				r = []
 				for step_idx in range(self.max_steps):
@@ -196,19 +219,42 @@ class LoggingCallback(BaseCallback):
 				avg_rew = rew_total / total_ep
 			else:
 				avg_rew = 0
+			diagnostic_log = {}
+			if adapter_diagnostics:
+				for key in adapter_diagnostics[0]:
+					diagnostic_log[f"eval/{key}"] = float(np.mean([item[key] for item in adapter_diagnostics]))
 			if self.use_wandb:
 				name = 'eval'
 				if deterministic:
 					wandb.log({
 						f"{name}/success_rate_deterministic": success_rate,
 						f"{name}/reward_deterministic": avg_rew,
+						**diagnostic_log,
 					}, step=self.log_count)
 				else:
 					wandb.log({
 						f"{name}/success_rate": success_rate,
 						f"{name}/reward": avg_rew,
 						f"{name}/timesteps": self.total_timesteps,
+						**diagnostic_log,
 					}, step=self.log_count)
+			if not deterministic and self.best_model_save_path is not None:
+				is_better = (
+					success_rate > self.best_eval_success
+					or (
+						np.isclose(success_rate, self.best_eval_success)
+						and avg_rew > self.best_eval_reward
+					)
+				)
+				if is_better:
+					self.best_eval_success = success_rate
+					self.best_eval_reward = avg_rew
+					os.makedirs(os.path.dirname(self.best_model_save_path), exist_ok=True)
+					agent.save(self.best_model_save_path)
+					print(
+						f"[eval] saved best model: success_rate={success_rate:.3f}, "
+						f"reward={avg_rew:.3f}, path={self.best_model_save_path}.zip"
+					)
 			print(f"[eval] done: total_time={time.time() - eval_start:.1f}s, success_rate={success_rate:.3f}, reward={avg_rew:.3f}")
 
 	def close_eval_env(self):
@@ -257,6 +303,9 @@ def collect_rollouts(model, env, num_steps, base_policy, cfg):
 				action = noise.reshape(cfg.env.n_envs, cfg.act_steps * cfg.action_dim).detach().cpu().numpy()
 		else:
 			noise = torch.randn(cfg.env.n_envs, cfg.act_steps, cfg.action_dim).to(device=cfg.device)
+			# Match the original DSRL-NA initial replay distribution. Adapter
+			# noise bounds apply to the learned actor, not this baseline rollout.
+			noise = noise.clamp(-cfg.train.action_magnitude, cfg.train.action_magnitude)
 			action = base_policy(torch.tensor(obs, device=cfg.device, dtype=torch.float32), noise)
 		policy_time = time.time() - policy_start
 		env_start = time.time()

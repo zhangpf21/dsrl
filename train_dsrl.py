@@ -122,7 +122,7 @@ def main(cfg: OmegaConf):
 	net_arch = []
 	for _ in range(cfg.train.num_layers):
 		net_arch.append(cfg.train.layer_size)
-	use_adapter = cfg.algorithm == 'dsrl_sac' and bool(OmegaConf.select(cfg, "adapter.enabled", default=False))
+	use_adapter = bool(OmegaConf.select(cfg, "adapter.enabled", default=False))
 	log_std_init = (
 		float(OmegaConf.select(cfg, "adapter.log_std_init", default=0.0))
 		if use_adapter
@@ -135,6 +135,7 @@ def main(cfg: OmegaConf):
 		post_linear_modules=post_linear_modules,
 		n_critics=cfg.train.n_critics,
 	)
+	adapter_kwargs = None
 	if use_adapter:
 		adapter_feature_dim = int(
 			OmegaConf.select(
@@ -143,20 +144,30 @@ def main(cfg: OmegaConf):
 				default=getattr(base_policy.base_policy, "hidden_dim", 256),
 			)
 		)
-		policy_kwargs["adapter_kwargs"] = dict(
+		adapter_kwargs = dict(
 			enabled=True,
 			latent_steps=int(OmegaConf.select(cfg, "adapter.latent_steps", default=1)),
 			noise_steps=int(OmegaConf.select(cfg, "adapter.noise_steps", default=cfg.act_steps)),
 			noise_dim=int(cfg.action_dim),
+			noise_magnitude=float(OmegaConf.select(cfg, "adapter.noise_magnitude", default=cfg.train.action_magnitude)),
 			control_dim=int(OmegaConf.select(cfg, "adapter.control_dim", default=16)),
 			gate_dim=int(OmegaConf.select(cfg, "adapter.gate_dim", default=1)),
 			feature_dim=adapter_feature_dim,
 			hidden_dim=int(OmegaConf.select(cfg, "adapter.hidden_dim", default=128)),
+			feature_init_std=float(OmegaConf.select(cfg, "adapter.feature_init_std", default=1e-3)),
 			feature_scale=float(OmegaConf.select(cfg, "adapter.feature_scale", default=0.25)),
 			gate_max=float(OmegaConf.select(cfg, "adapter.gate_max", default=0.2)),
 			gate_logit_scale=float(OmegaConf.select(cfg, "adapter.gate_logit_scale", default=5.0)),
 			gate_logit_bias=float(OmegaConf.select(cfg, "adapter.gate_logit_bias", default=-2.5)),
+			injection_scale=float(OmegaConf.select(cfg, "adapter.injection_scale", default=1.0)),
+			control_log_std_init=float(OmegaConf.select(cfg, "adapter.control_log_std_init", default=-3.0)),
+			entropy_noise_only=bool(OmegaConf.select(cfg, "adapter.entropy_noise_only", default=True)),
+			warmup_steps=int(OmegaConf.select(cfg, "adapter.warmup_steps", default=0)),
+			ramp_steps=int(OmegaConf.select(cfg, "adapter.ramp_steps", default=0)),
+			gradient_scale=float(OmegaConf.select(cfg, "adapter.gradient_scale", default=1.0)),
 		)
+		if cfg.algorithm == 'dsrl_sac':
+			policy_kwargs["adapter_kwargs"] = adapter_kwargs
 	phase_time = time.time()
 	if cfg.algorithm == 'dsrl_sac':
 		model = SAC(
@@ -164,6 +175,9 @@ def main(cfg: OmegaConf):
 			env,
 			device=cfg.device,
 			learning_rate=cfg.train.actor_lr,
+			actor_lr=float(OmegaConf.select(cfg, "train.actor_lr", default=cfg.train.actor_lr)),
+			critic_lr=float(OmegaConf.select(cfg, "train.critic_lr", default=cfg.train.actor_lr)),
+			ent_coef_lr=float(OmegaConf.select(cfg, "train.temp_lr", default=cfg.train.actor_lr)),
 			buffer_size=20000000,      # Replay buffer size
 			learning_starts=1,    # How many steps before learning starts (total steps for all env combined)
 			batch_size=cfg.train.batch_size,
@@ -184,6 +198,7 @@ def main(cfg: OmegaConf):
 			action_norm_regularization=float(OmegaConf.select(cfg, "train.action_norm_regularization", default=0.0)),
 			adapter_l2_coef=float(OmegaConf.select(cfg, "adapter.l2_coef", default=0.0)),
 			adapter_gate_l1_coef=float(OmegaConf.select(cfg, "adapter.gate_l1_coef", default=0.0)),
+			critic_reduction=str(OmegaConf.select(cfg, "train.critic_reduction", default="min")),
 		)
 	elif cfg.algorithm == 'dsrl_na':
 		model = DSRL(
@@ -212,9 +227,34 @@ def main(cfg: OmegaConf):
 			diffusion_act_dim=(cfg.act_steps, cfg.action_dim),
 			noise_critic_grad_steps=cfg.train.noise_critic_grad_steps,
 			critic_backup_combine_type=cfg.train.critic_backup_combine_type,
+			actor_gradient_steps=int(OmegaConf.select(cfg, "train.actor_gradient_steps", default=-1)),
+			adapter_kwargs=adapter_kwargs,
+			action_norm_regularization=float(OmegaConf.select(cfg, "train.action_norm_regularization", default=0.0)),
+			adapter_l2_coef=float(OmegaConf.select(cfg, "adapter.l2_coef", default=0.0)),
+			adapter_gate_l1_coef=float(OmegaConf.select(cfg, "adapter.gate_l1_coef", default=0.0)),
 		)
 	if cfg.algorithm == 'dsrl_sac' and hasattr(env, "set_adapter_actor"):
 		env.set_adapter_actor(model.actor)
+	if use_adapter:
+		latent_dim = (
+			adapter_kwargs["noise_steps"] * adapter_kwargs["noise_dim"]
+			+ adapter_kwargs["latent_steps"]
+			* (adapter_kwargs["control_dim"] + adapter_kwargs["gate_dim"])
+		)
+		critic_latent_dim = (
+			adapter_kwargs["noise_steps"] * adapter_kwargs["noise_dim"]
+			+ adapter_kwargs["latent_steps"]
+			* (adapter_kwargs["control_dim"] + adapter_kwargs["gate_dim"])
+		)
+		print(
+			f"[setup] adapter backend={cfg.algorithm}, latent_dim={latent_dim} "
+			f"(noise={adapter_kwargs['noise_steps']}x{adapter_kwargs['noise_dim']}, "
+			f"control={adapter_kwargs['latent_steps']}x{adapter_kwargs['control_dim']}, "
+			f"gate={adapter_kwargs['latent_steps']}x{adapter_kwargs['gate_dim']}), "
+			f"critic_latent_dim={critic_latent_dim}, feature_dim={adapter_kwargs['feature_dim']}, "
+			f"warmup={adapter_kwargs['warmup_steps']}, ramp={adapter_kwargs['ramp_steps']}, "
+			f"adapter_gradient_scale={adapter_kwargs['gradient_scale']}"
+		)
 	print(f"[timing] RL model setup: {time.time() - phase_time:.1f}s")
 
 	checkpoint_callback = CheckpointCallback(
@@ -263,6 +303,7 @@ def main(cfg: OmegaConf):
 		algorithm=cfg.algorithm,
 		max_steps=MAX_STEPS,
 		deterministic_eval=cfg.deterministic_eval,
+		best_model_save_path=cfg.logdir+"/checkpoint/best_eval",
 	)
 
 	if run_initial_eval and eval_episodes > 0:
@@ -290,7 +331,8 @@ def main(cfg: OmegaConf):
 	print(
 		f"[setup] starting learn: total_timesteps={total_timesteps}, "
 		f"batch_size={cfg.train.batch_size}, utd={cfg.train.utd}, "
-		f"noise_critic_grad_steps={cfg.train.noise_critic_grad_steps}"
+		f"noise_critic_grad_steps={cfg.train.noise_critic_grad_steps}, "
+		f"actor_gradient_steps={OmegaConf.select(cfg, 'train.actor_gradient_steps', default=-1)}"
 	)
 	model.learn(
 		total_timesteps=total_timesteps,

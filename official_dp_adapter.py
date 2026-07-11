@@ -136,6 +136,84 @@ class OfficialTransformerForDiffusion(nn.Module):
 		self.obs_as_cond = obs_as_cond
 		self.encoder_only = encoder_only
 
+	def _adapter_delta(
+		self,
+		x: torch.Tensor,
+		adapter_feature: Optional[torch.Tensor],
+		adapter_gate: Optional[torch.Tensor],
+		adapter_scale: float,
+	):
+		if adapter_feature is None:
+			return None
+		if adapter_feature.shape[:2] != x.shape[:2]:
+			raise ValueError(
+				f"adapter_feature shape {tuple(adapter_feature.shape)} must match "
+				f"hidden token shape (*, {x.shape[1]}, {x.shape[2]})"
+			)
+		if adapter_feature.shape[-1] != x.shape[-1]:
+			raise ValueError(
+				f"adapter_feature dim {adapter_feature.shape[-1]} does not match "
+				f"Transformer hidden dim {x.shape[-1]}"
+			)
+		if adapter_gate is None:
+			adapter_gate = torch.ones((*adapter_feature.shape[:-1], 1), device=x.device, dtype=x.dtype)
+		if adapter_gate.shape[:2] != x.shape[:2]:
+			raise ValueError(
+				f"adapter_gate shape {tuple(adapter_gate.shape)} must match "
+				f"hidden token shape (*, {x.shape[1]}, 1)"
+			)
+		return float(adapter_scale) * adapter_gate.to(dtype=x.dtype) * torch.tanh(adapter_feature.to(dtype=x.dtype))
+
+	def _inject_adapter(
+		self,
+		x: torch.Tensor,
+		adapter_feature: Optional[torch.Tensor],
+		adapter_gate: Optional[torch.Tensor],
+		adapter_scale: float,
+	):
+		delta = self._adapter_delta(x, adapter_feature, adapter_gate, adapter_scale)
+		if delta is None:
+			return x
+		return x + delta
+
+	def _run_decoder_with_adapter(
+		self,
+		tgt: torch.Tensor,
+		memory: torch.Tensor,
+		adapter_feature: Optional[torch.Tensor],
+		adapter_gate: Optional[torch.Tensor],
+		adapter_scale: float,
+	):
+		x = tgt
+		for layer in self.decoder.layers:
+			x = layer(
+				x,
+				memory,
+				tgt_mask=self.mask,
+				memory_mask=self.memory_mask,
+			)
+			x = self._inject_adapter(x, adapter_feature, adapter_gate, adapter_scale)
+		if self.decoder.norm is not None:
+			x = self.decoder.norm(x)
+		return x
+
+	def _run_encoder_with_adapter(
+		self,
+		src: torch.Tensor,
+		adapter_feature: Optional[torch.Tensor],
+		adapter_gate: Optional[torch.Tensor],
+		adapter_scale: float,
+	):
+		x = src
+		for layer in self.encoder.layers:
+			x = layer(x, src_mask=self.mask)
+			action_x = x[:, 1:, :]
+			action_x = self._inject_adapter(action_x, adapter_feature, adapter_gate, adapter_scale)
+			x = torch.cat([x[:, :1, :], action_x], dim=1)
+		if self.encoder.norm is not None:
+			x = self.encoder.norm(x)
+		return x
+
 	def forward(
 		self,
 		sample: torch.Tensor,
@@ -157,7 +235,12 @@ class OfficialTransformerForDiffusion(nn.Module):
 			token_embeddings = torch.cat([time_emb, input_emb], dim=1)
 			position_embeddings = self.pos_emb[:, : token_embeddings.shape[1], :]
 			x = self.drop(token_embeddings + position_embeddings)
-			x = self.encoder(src=x, mask=self.mask)
+			x = self._run_encoder_with_adapter(
+				x,
+				adapter_feature=adapter_feature,
+				adapter_gate=adapter_gate,
+				adapter_scale=adapter_scale,
+			)
 			x = x[:, 1:, :]
 		else:
 			cond_embeddings = time_emb
@@ -170,32 +253,13 @@ class OfficialTransformerForDiffusion(nn.Module):
 
 			position_embeddings = self.pos_emb[:, : input_emb.shape[1], :]
 			x = self.drop(input_emb + position_embeddings)
-			x = self.decoder(
-				tgt=x,
-				memory=memory,
-				tgt_mask=self.mask,
-				memory_mask=self.memory_mask,
+			x = self._run_decoder_with_adapter(
+				x,
+				memory,
+				adapter_feature=adapter_feature,
+				adapter_gate=adapter_gate,
+				adapter_scale=adapter_scale,
 			)
-
-		if adapter_feature is not None:
-			if adapter_feature.shape[:2] != x.shape[:2]:
-				raise ValueError(
-					f"adapter_feature shape {tuple(adapter_feature.shape)} must match "
-					f"hidden token shape (*, {x.shape[1]}, {x.shape[2]})"
-				)
-			if adapter_feature.shape[-1] != x.shape[-1]:
-				raise ValueError(
-					f"adapter_feature dim {adapter_feature.shape[-1]} does not match "
-					f"Transformer hidden dim {x.shape[-1]}"
-				)
-			if adapter_gate is None:
-				adapter_gate = torch.ones((*adapter_feature.shape[:-1], 1), device=x.device, dtype=x.dtype)
-			if adapter_gate.shape[:2] != x.shape[:2]:
-				raise ValueError(
-					f"adapter_gate shape {tuple(adapter_gate.shape)} must match "
-					f"hidden token shape (*, {x.shape[1]}, 1)"
-				)
-			x = x + float(adapter_scale) * adapter_gate.to(dtype=x.dtype) * torch.tanh(adapter_feature.to(dtype=x.dtype))
 
 		x = self.ln_f(x)
 		return self.head(x)
@@ -345,6 +409,10 @@ class OfficialDiffusionPolicyAdapter(nn.Module):
 			raise ValueError(f"Expected 1, {self.n_action_steps}, or {self.horizon} adapter steps, got {value.shape[1]}")
 		trajectory = value.new_zeros(value.shape[0], self.horizon, feature_dim)
 		trajectory[:, self.start : self.end] = value
+		if self.start > 0:
+			trajectory[:, : self.start] = value[:, :1]
+		if self.end < self.horizon:
+			trajectory[:, self.end :] = value[:, -1:]
 		return trajectory
 
 	def _ddim_sample(self, trajectory, obs_cond, adapter_feature=None, adapter_gate=None, adapter_scale: float = 0.0):

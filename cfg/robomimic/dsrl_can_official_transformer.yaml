@@ -5,7 +5,7 @@ hydra:
   run:
     dir: ${logdir}
 
-name: robomimic_can_dsrl_official_transformer_adapter_${now:%Y-%m-%d}_${now:%H-%M-%S}_${seed}
+name: robomimic_can_dsrl_na_official_transformer_adapter_v4_${now:%Y-%m-%d}_${now:%H-%M-%S}_${seed}
 logdir: ${log_dir}/robomimic-dsrl/${name}/${now:%Y-%m-%d}_${now:%H-%M-%S}_${seed}
 offline_data_path: ./dppo/log/robomimic/can_test/train_offline.npz
 dppo_path: ./dppo
@@ -14,7 +14,7 @@ dppo_path: ./dppo
 # absolute 10-D actions: xyz + rotation_6d + gripper.
 normalization_path: null
 
-algorithm: dsrl_sac # options are: dsrl_na, dsrl_sac
+algorithm: dsrl_na # options are: dsrl_na, dsrl_sac
 
 seed: 1
 device: cuda:0
@@ -63,21 +63,22 @@ wandb:
 
 train:
   tau: 0.005
-  actor_lr: 5e-5
+  actor_lr: 3e-4
   batch_size: 256
   train_freq: 1
-  utd: 1
+  utd: 20
   noise_critic_grad_steps: 10
+  actor_gradient_steps: 20
   use_layer_norm: True
   layer_size: 2048
   num_layers: 3
   discount: 0.99
   ent_coef: -1
-  target_ent: -10.0
+  target_ent: 0.0
   init_rollout_steps: 100
   action_magnitude: 1.5
-  action_norm_regularization: 1.0
-  n_critics: 4
+  action_norm_regularization: 0.0
+  n_critics: 2
   critic_backup_combine_type: min
 
 adapter:
@@ -87,12 +88,17 @@ adapter:
   # Keep diffusion noise per action step; repeating noise breaks the act4 base policy.
   latent_steps: 1
   noise_steps: 4
+  # The DSRL-NA actor uses the wrapped Robomimic action bounds [-1, 1].
   noise_magnitude: 1.0
-  log_std_init: -2.0
+  # Noise rows keep the baseline initialization; only adapter controls use this low variance.
+  log_std_init: 0.0
+  control_log_std_init: -3.0
+  entropy_noise_only: True
   control_dim: 16
   gate_dim: 1
   feature_dim: 256
   hidden_dim: 128
+  feature_init_std: 1e-3
   feature_scale: 0.05
   gate_max: 0.05
   gate_logit_scale: 5.0
@@ -100,6 +106,10 @@ adapter:
   injection_scale: 5e-4
   l2_coef: 1.0
   gate_l1_coef: 1.0
+  # Keep DSRL noise learning unchanged while introducing adapter control slowly.
+  warmup_steps: 50000
+  ramp_steps: 50000
+  gradient_scale: 0.05
 
 official_diffusion_policy:
   abs_action: True
