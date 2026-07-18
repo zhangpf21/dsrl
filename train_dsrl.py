@@ -232,6 +232,8 @@ def main(cfg: OmegaConf):
 			action_norm_regularization=float(OmegaConf.select(cfg, "train.action_norm_regularization", default=0.0)),
 			adapter_l2_coef=float(OmegaConf.select(cfg, "adapter.l2_coef", default=0.0)),
 			adapter_gate_l1_coef=float(OmegaConf.select(cfg, "adapter.gate_l1_coef", default=0.0)),
+			adapter_control_l2_coef=float(OmegaConf.select(cfg, "adapter.control_l2_coef", default=0.0)),
+			adapter_gate_code_l2_coef=float(OmegaConf.select(cfg, "adapter.gate_code_l2_coef", default=0.0)),
 		)
 	if cfg.algorithm == 'dsrl_sac' and hasattr(env, "set_adapter_actor"):
 		env.set_adapter_actor(model.actor)

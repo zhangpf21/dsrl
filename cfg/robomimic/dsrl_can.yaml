@@ -25,13 +25,13 @@ act_steps: 4 # action chunk size of base policy
 load_offline_data: False # if true, load offline demonstration data into replay buffer
 deterministic_eval: False # if true, run eval with both deterministic actions, as well as stochastic
 
-eval_interval: 3000
-num_evals: 200
+eval_interval: 150
+num_evals: 100
 save_model_interval: 10000
 save_replay_buffer: False
 
 env:
-  n_envs:  4
+  n_envs:  50
   n_eval_envs: 25
   name: ${env_name}
   max_episode_steps: 300
@@ -62,7 +62,7 @@ train:
   actor_lr: 3e-4
   batch_size: 256
   train_freq: 1 # Update model after this many environment steps
-  utd: 20 # Number of gradient steps to take per update
+  utd: 10 # Number of gradient steps to take per update
   noise_critic_grad_steps: 10 # Number of gradient steps to take per update when fitting noise critic 
   use_layer_norm: True
   layer_size: 2048 # Layer size for actor and critic

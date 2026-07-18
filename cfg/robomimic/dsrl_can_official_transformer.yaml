@@ -107,7 +107,7 @@ adapter:
   gate_logit_bias: -2.5
   injection_scale: 5e-4
   l2_coef: 5e-3
-  gate_l1_coef: 1e-3
+  gate_l1_coef: 5e-3
   warmup_steps: 0
   ramp_steps: 0
   gradient_scale: 1.0

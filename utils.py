@@ -132,6 +132,7 @@ class LoggingCallback(BaseCallback):
 						"train/adapter_effective_delta_norm",
 						"train/noise_l2",
 						"train/control_code_l2",
+						"train/gate_code_l2",
 						"train/noise_saturation_rate",
 						"train/control_code_saturation_rate",
 						"train/gate_code_mean",
