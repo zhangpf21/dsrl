@@ -9,7 +9,19 @@ import gymnasium
 from gymnasium import spaces
 from stable_baselines3.common.vec_env import VecEnvWrapper
 import json
+import types
 from scipy.spatial.transform import Rotation
+
+# robomimic 0.3.0 imports mujoco_py only to expose its rollout exception,
+# while robosuite 1.4.1 uses the maintained `mujoco` Python package. Provide
+# that narrow compatibility surface when the legacy package is unavailable.
+try:
+	import mujoco_py  # noqa: F401
+except ModuleNotFoundError:
+	import mujoco
+	mujoco_py_compat = types.ModuleType("mujoco_py")
+	mujoco_py_compat.builder = types.SimpleNamespace(MujocoException=mujoco.FatalError)
+	sys.modules["mujoco_py"] = mujoco_py_compat
 
 from dppo.env.gym_utils.wrapper import wrapper_dict
 import robomimic.utils.env_utils as EnvUtils
