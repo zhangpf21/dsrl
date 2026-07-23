@@ -160,6 +160,7 @@ def main(cfg: OmegaConf):
 			gate_logit_scale=float(OmegaConf.select(cfg, "adapter.gate_logit_scale", default=5.0)),
 			gate_logit_bias=float(OmegaConf.select(cfg, "adapter.gate_logit_bias", default=-2.5)),
 			injection_scale=float(OmegaConf.select(cfg, "adapter.injection_scale", default=1.0)),
+			critic_effect_scale=float(OmegaConf.select(cfg, "adapter.critic_effect_scale", default=1.0)),
 			control_log_std_init=float(OmegaConf.select(cfg, "adapter.control_log_std_init", default=-3.0)),
 			entropy_noise_only=bool(OmegaConf.select(cfg, "adapter.entropy_noise_only", default=True)),
 			warmup_steps=int(OmegaConf.select(cfg, "adapter.warmup_steps", default=0)),
@@ -255,6 +256,7 @@ def main(cfg: OmegaConf):
 			f"gate={adapter_kwargs['latent_steps']}x{adapter_kwargs['gate_dim']}), "
 			f"critic_latent_dim={critic_latent_dim}, feature_dim={adapter_kwargs['feature_dim']}, "
 			f"warmup={adapter_kwargs['warmup_steps']}, ramp={adapter_kwargs['ramp_steps']}, "
+			f"critic_effect_scale={adapter_kwargs['critic_effect_scale']}, "
 			f"adapter_gradient_scale={adapter_kwargs['gradient_scale']}"
 		)
 	print(f"[timing] RL model setup: {time.time() - phase_time:.1f}s")

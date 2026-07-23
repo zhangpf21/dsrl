@@ -20,8 +20,10 @@ git_rewrite_commit_history.sh
 models/
 logs/
 wandb/
+/plots/
 dppo/log/
 dppo/checkpoints/
+Plotting/
 
 # Setuptools distribution and build folders.
 /dist/
